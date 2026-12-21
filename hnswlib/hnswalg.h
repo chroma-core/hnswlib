@@ -11,12 +11,169 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <algorithm>
 #include <set>
 #include <climits>
 #include <cstring>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace hnswlib
 {
+    // The three buffers of an index that grow with it (the base layer, the lengths and the pointers to the upper layers)
+    // are mapped from the system on Linux, not taken from malloc. Once glibc has freed a block above its mmap threshold
+    // it raises the threshold and serves blocks of that size from its arenas, which keep the memory after the free; an
+    // index loaded or resized at every flush then leaves the arenas larger at each flush. A mapping goes back to the
+    // system at its free. Elsewhere the buffers stay with malloc.
+    namespace index_memory
+    {
+#if defined(__linux__)
+        // The length of the mapping, kept before the buffer; 64 bytes keep the buffer aligned as the mapping is.
+        constexpr size_t HEAD = 64;
+
+        inline size_t mappedLength(size_t bytes)
+        {
+            const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+            return (bytes + HEAD + page - 1) / page * page;
+        }
+
+        inline void *allocate(size_t bytes)
+        {
+            const size_t length = mappedLength(bytes);
+            void *base = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (base == MAP_FAILED)
+                return nullptr;
+            *(size_t *)base = length;
+            return (char *)base + HEAD;
+        }
+
+        inline void *reallocate(void *buffer, size_t bytes)
+        {
+            if (buffer == nullptr)
+                return allocate(bytes);
+            char *base = (char *)buffer - HEAD;
+            const size_t length = mappedLength(bytes);
+            void *moved = mremap(base, *(size_t *)base, length, MREMAP_MAYMOVE);
+            if (moved == MAP_FAILED)
+                return nullptr;
+            *(size_t *)moved = length;
+            return (char *)moved + HEAD;
+        }
+
+        inline void release(void *buffer)
+        {
+            if (buffer == nullptr)
+                return;
+            char *base = (char *)buffer - HEAD;
+            munmap(base, *(size_t *)base);
+        }
+#else
+        inline void *allocate(size_t bytes) { return malloc(bytes); }
+        inline void *reallocate(void *buffer, size_t bytes) { return realloc(buffer, bytes); }
+        inline void release(void *buffer) { free(buffer); }
+#endif
+    }
+
+    // Bytes that grow, kept in index_memory: the journal of a save built in memory, which can be as large as the index.
+    class IndexBytes
+    {
+    public:
+        IndexBytes() {}
+        IndexBytes(const IndexBytes &) = delete;
+        IndexBytes &operator=(const IndexBytes &) = delete;
+
+        IndexBytes(IndexBytes &&other) : data_(other.data_), size_(other.size_), capacity_(other.capacity_)
+        {
+            other.data_ = nullptr;
+            other.size_ = 0;
+            other.capacity_ = 0;
+        }
+
+        IndexBytes &operator=(IndexBytes &&other)
+        {
+            if (this != &other)
+            {
+                index_memory::release(data_);
+                data_ = other.data_;
+                size_ = other.size_;
+                capacity_ = other.capacity_;
+                other.data_ = nullptr;
+                other.size_ = 0;
+                other.capacity_ = 0;
+            }
+            return *this;
+        }
+
+        ~IndexBytes() { index_memory::release(data_); }
+
+        void reserve(size_t capacity)
+        {
+            if (capacity <= capacity_)
+                return;
+            char *grown = (char *)index_memory::reallocate(data_, capacity);
+            if (grown == nullptr)
+                throw std::runtime_error("Not enough memory for the journal of a save");
+            data_ = grown;
+            capacity_ = capacity;
+        }
+
+        void append(const char *data, size_t size)
+        {
+            if (size == 0)
+                return;
+            if (size > capacity_ - size_)
+                reserve(std::max(size_ + size, 2 * capacity_));
+            std::memcpy(data_ + size_, data, size);
+            size_ += size;
+        }
+
+        const char *data() const { return data_; }
+        size_t size() const { return size_; }
+        bool empty() const { return size_ == 0; }
+
+    private:
+        char *data_ = nullptr;
+        size_t size_ = 0;
+        size_t capacity_ = 0;
+    };
+
+    // A whole file of a save, as its caller holds it: its bytes are copied once, into the journal.
+    struct PersistWholeFile
+    {
+        std::string name;
+        const char *data;
+        size_t size;
+    };
+
+    inline std::vector<PersistWholeFile> persistWholeFiles(const std::vector<std::pair<std::string, std::string>> &whole_files)
+    {
+        std::vector<PersistWholeFile> files;
+        for (const auto &whole : whole_files)
+            files.push_back(PersistWholeFile{whole.first, whole.second.data(), whole.second.size()});
+        return files;
+    }
+
     #define HEADER_FIELDS(ACTION) \
     ACTION(PERSISTENCE_VERSION) \
     ACTION(offsetLevel0_) \
@@ -160,6 +317,475 @@ namespace hnswlib
     typedef unsigned int linklistsizeint;
     const int PERSISTENCE_VERSION = 1; // Used by persistent indices to check if the index on disk is compatible with the code
 
+    // The journal of a save (persistDirtyWithJournal): the bytes that persistDirty writes, each with its file and
+    // offset, written before persistDirty starts, removed once the four files are written. persistDirty
+    // writes the files in place, so a kill in the middle of it leaves files of two checkpoints; applyPersistJournal
+    // writes the bytes of the journal again at load. The layout: the magic and the version, then records of a file (an
+    // index in PERSIST_JOURNAL_FILES), an offset, a size and the bytes, then the number of records and the FNV-1a 64 of
+    // every byte before it. A journal without a valid end was cut while it was written, before persistDirty touched
+    // any file: it is removed without being applied. Its name is no longer than data_level0.bin: on Windows the files
+    // are opened without long paths, so a folder that holds data_level0.bin within MAX_PATH holds the journal too.
+    // A record can also hold a whole file of the caller, as the ID map that goes with the index, so that the save of the
+    // index and of that file is whole or thrown away: the file of the record is PERSIST_JOURNAL_WHOLE_FILE, the offset
+    // the length of its name, the size that of its name and its bytes, which follow. A journal of another version than
+    // PERSIST_JOURNAL_VERSION is removed as an incomplete one.
+    const char PERSIST_JOURNAL_FILE[] = "journal.bin";
+    const char PERSIST_JOURNAL_MAGIC[8] = {'H', 'N', 'S', 'W', 'J', 'R', 'N', 'L'};
+    const uint32_t PERSIST_JOURNAL_VERSION = 2;
+    const char *const PERSIST_JOURNAL_FILES[4] = {"header.bin", "data_level0.bin", "length.bin", "link_lists.bin"};
+    const uint8_t PERSIST_JOURNAL_HEADER = 0;
+    const uint8_t PERSIST_JOURNAL_DATA_LEVEL0 = 1;
+    const uint8_t PERSIST_JOURNAL_LENGTH = 2;
+    const uint8_t PERSIST_JOURNAL_LINK_LISTS = 3;
+    const uint8_t PERSIST_JOURNAL_WHOLE_FILE = 4;
+    const size_t PERSIST_JOURNAL_PIECE = 1 << 20;
+
+    enum class PersistJournalOutcome
+    {
+        None = 0,      // no journal
+        Applied = 1,   // a complete journal, written again to the files
+        Discarded = 2, // an incomplete journal, removed
+    };
+
+    class Fnv1a64
+    {
+    public:
+        void update(const char *data, size_t size)
+        {
+            for (size_t i = 0; i < size; i++)
+                hash_ = (hash_ ^ (unsigned char)data[i]) * 1099511628211ULL;
+        }
+
+        uint64_t value() const { return hash_; }
+
+    private:
+        uint64_t hash_ = 14695981039346656037ULL;
+    };
+
+    // Makes the writes to a file durable: the files of an index are written through streams, which cannot sync.
+    inline void syncPersistedFile(const std::string &path)
+    {
+#ifdef _WIN32
+        int fd = _open(path.c_str(), _O_RDWR | _O_BINARY);
+        if (fd < 0)
+            throw std::runtime_error("Cannot open file to sync: " + path);
+        int result = _commit(fd);
+        _close(fd);
+#else
+        int fd = open(path.c_str(), O_RDWR);
+        if (fd < 0)
+            throw std::runtime_error("Cannot open file to sync: " + path);
+        int result = fsync(fd);
+        close(fd);
+#endif
+        if (result != 0)
+            throw std::runtime_error("Cannot sync file: " + path);
+    }
+
+    // Writes a whole file in place of the one there, its bytes made durable when sync is set. On Windows the path is taken
+    // as a long path, so that a file with a longer name than data_level0.bin is written wherever the index is.
+    inline void writePersistedWholeFile(const std::string &path, const char *data, size_t size, bool sync = true)
+    {
+#ifdef _WIN32
+        int wide_size = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (wide_size <= 0)
+            throw std::runtime_error("Cannot convert path: " + path);
+        std::wstring wide(wide_size, 0);
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], wide_size);
+        wide.resize(wide_size - 1);
+        DWORD full_size = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+        if (full_size == 0)
+            throw std::runtime_error("Cannot resolve path: " + path);
+        std::wstring full(full_size, 0);
+        full_size = GetFullPathNameW(wide.c_str(), full_size, &full[0], nullptr);
+        full.resize(full_size);
+        const std::wstring prefix = L"\\\\?\\";
+        std::wstring long_path = full.rfind(prefix, 0) == 0 ? full : prefix + full;
+        HANDLE file = CreateFileW(long_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("Cannot open file: " + path);
+        DWORD written = 0;
+        bool ok = size == 0 || (WriteFile(file, data, (DWORD)size, &written, nullptr) && written == size);
+        ok = ok && (!sync || FlushFileBuffers(file));
+        CloseHandle(file);
+        if (!ok)
+            throw std::runtime_error("Cannot write file: " + path);
+#else
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            throw std::runtime_error("Cannot open file: " + path);
+        size_t done = 0;
+        while (done < size)
+        {
+            ssize_t n = write(fd, data + done, size - done);
+            if (n <= 0)
+            {
+                close(fd);
+                throw std::runtime_error("Cannot write file: " + path);
+            }
+            done += (size_t)n;
+        }
+        int result = sync ? fsync(fd) : 0;
+        int closed = close(fd);
+        if (result != 0 || closed != 0)
+            throw std::runtime_error("Cannot sync file: " + path);
+#endif
+    }
+
+    // Makes a file created or removed in a directory durable. Windows has no sync of a directory.
+    inline void syncPersistDirectory(const std::string &path)
+    {
+#ifdef _WIN32
+        (void)path;
+#else
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0)
+            throw std::runtime_error("Cannot open directory to sync: " + path);
+        int result = fsync(fd);
+        close(fd);
+        if (result != 0)
+            throw std::runtime_error("Cannot sync directory: " + path);
+#endif
+    }
+
+    inline void removePersistJournal(const std::string &location, bool sync = true)
+    {
+        std::string path = location + "/" + PERSIST_JOURNAL_FILE;
+        if (std::remove(path.c_str()) != 0)
+        {
+            if (errno == ENOENT)
+                return;
+            throw std::runtime_error("Cannot remove journal: " + path);
+        }
+        if (sync)
+            syncPersistDirectory(location);
+    }
+
+    // Writes a journal through stdio, which can sync it, with the FNV-1a 64 of what it writes.
+    class PersistJournalWriter
+    {
+    public:
+        explicit PersistJournalWriter(const std::string &path) : path_(path)
+        {
+            file_ = std::fopen(path.c_str(), "wb");
+            if (file_ == nullptr)
+                throw std::runtime_error("Cannot open journal: " + path);
+            write(PERSIST_JOURNAL_MAGIC, sizeof(PERSIST_JOURNAL_MAGIC));
+            writePOD(PERSIST_JOURNAL_VERSION);
+        }
+
+        ~PersistJournalWriter()
+        {
+            if (file_ != nullptr)
+                std::fclose(file_);
+        }
+
+        // The head of a record; its size bytes follow with write.
+        void record(uint8_t file, uint64_t offset, uint64_t size)
+        {
+            writePOD(file);
+            writePOD(offset);
+            writePOD(size);
+            records_++;
+        }
+
+        // A record of a whole file, its name then its bytes.
+        void wholeFile(const std::string &name, const char *data, size_t size)
+        {
+            record(PERSIST_JOURNAL_WHOLE_FILE, name.size(), name.size() + size);
+            write(name.data(), name.size());
+            write(data, size);
+        }
+
+        void write(const char *data, size_t size)
+        {
+            if (size != 0 && std::fwrite(data, 1, size, file_) != size)
+                throw std::runtime_error("Cannot write journal: " + path_);
+            hash_.update(data, size);
+        }
+
+        template <typename T>
+        void writePOD(const T &value)
+        {
+            write((const char *)&value, sizeof(T));
+        }
+
+        // The end of the journal, then its bytes written, and made durable when sync is set.
+        void finish(bool sync = true)
+        {
+            writePOD(records_);
+            uint64_t hash = hash_.value();
+            write((const char *)&hash, sizeof(hash));
+            if (std::fflush(file_) != 0)
+                throw std::runtime_error("Cannot write journal: " + path_);
+#ifdef _WIN32
+            int synced = sync ? _commit(_fileno(file_)) : 0;
+#else
+            int synced = sync ? fsync(fileno(file_)) : 0;
+#endif
+            int closed = std::fclose(file_);
+            file_ = nullptr;
+            if (synced != 0 || closed != 0)
+                throw std::runtime_error("Cannot sync journal: " + path_);
+        }
+
+    private:
+        std::string path_;
+        std::FILE *file_ = nullptr;
+        Fnv1a64 hash_;
+        uint64_t records_ = 0;
+    };
+
+    // A journal of the same layout as PersistJournalWriter's, built in memory: the journal of a save whose files are
+    // written later, without the lock of the index (takePersistJournal, persistJournalBytes).
+    class PersistJournalBuffer
+    {
+    public:
+        PersistJournalBuffer()
+        {
+            write(PERSIST_JOURNAL_MAGIC, sizeof(PERSIST_JOURNAL_MAGIC));
+            writePOD(PERSIST_JOURNAL_VERSION);
+        }
+
+        void record(uint8_t file, uint64_t offset, uint64_t size)
+        {
+            writePOD(file);
+            writePOD(offset);
+            writePOD(size);
+            records_++;
+        }
+
+        void wholeFile(const std::string &name, const char *data, size_t size)
+        {
+            record(PERSIST_JOURNAL_WHOLE_FILE, name.size(), name.size() + size);
+            write(name.data(), name.size());
+            write(data, size);
+        }
+
+        void write(const char *data, size_t size)
+        {
+            bytes_.append(data, size);
+            hash_.update(data, size);
+        }
+
+        template <typename T>
+        void writePOD(const T &value)
+        {
+            write((const char *)&value, sizeof(T));
+        }
+
+        // Room for records of this many bytes and for the end, so that the journal is allocated once.
+        void reserve(size_t records)
+        {
+            bytes_.reserve(bytes_.size() + records + sizeof(records_) + sizeof(uint64_t));
+        }
+
+        // The end of the journal, and its bytes.
+        IndexBytes finish()
+        {
+            writePOD(records_);
+            uint64_t hash = hash_.value();
+            write((const char *)&hash, sizeof(hash));
+            return std::move(bytes_);
+        }
+
+    private:
+        IndexBytes bytes_;
+        Fnv1a64 hash_;
+        uint64_t records_ = 0;
+    };
+
+    // The bytes of the records a journal would hold, counted without writing them.
+    class PersistJournalLength
+    {
+    public:
+        void record(uint8_t file, uint64_t offset, uint64_t size)
+        {
+            size_ += sizeof(file) + sizeof(offset) + sizeof(size);
+        }
+
+        void wholeFile(const std::string &name, const char *data, size_t size)
+        {
+            record(PERSIST_JOURNAL_WHOLE_FILE, name.size(), name.size() + size);
+            size_ += name.size() + size;
+        }
+
+        void write(const char *data, size_t size) { size_ += size; }
+
+        template <typename T>
+        void writePOD(const T &value) { size_ += sizeof(T); }
+
+        size_t size() const { return size_; }
+
+    private:
+        size_t size_ = 0;
+    };
+
+    // Bytes of a journal, read and added to its hash; false at its end.
+    inline bool readPersistJournal(std::istream &input, char *data, size_t size, Fnv1a64 &hash)
+    {
+        input.read(data, size);
+        if ((size_t)input.gcount() != size)
+            return false;
+        hash.update(data, size);
+        return true;
+    }
+
+    // Whether a journal of size bytes is complete: records up to an end with their number and the FNV-1a 64 of every
+    // byte before it.
+    inline bool persistJournalComplete(std::istream &input, uint64_t size)
+    {
+        const uint64_t head = sizeof(PERSIST_JOURNAL_MAGIC) + sizeof(uint32_t);
+        const uint64_t record_head = sizeof(uint8_t) + 2 * sizeof(uint64_t);
+        const uint64_t end = 2 * sizeof(uint64_t);
+        if (size < head + end)
+            return false;
+        Fnv1a64 hash;
+        char magic[sizeof(PERSIST_JOURNAL_MAGIC)];
+        uint32_t version;
+        if (!readPersistJournal(input, magic, sizeof(magic), hash) ||
+            std::memcmp(magic, PERSIST_JOURNAL_MAGIC, sizeof(magic)) != 0 ||
+            !readPersistJournal(input, (char *)&version, sizeof(version), hash) || version != PERSIST_JOURNAL_VERSION)
+            return false;
+        std::vector<char> piece(PERSIST_JOURNAL_PIECE);
+        uint64_t position = head;
+        uint64_t records = 0;
+        while (position < size - end)
+        {
+            uint8_t file;
+            uint64_t offset;
+            uint64_t length;
+            if (size - end - position < record_head ||
+                !readPersistJournal(input, (char *)&file, sizeof(file), hash) ||
+                !readPersistJournal(input, (char *)&offset, sizeof(offset), hash) ||
+                !readPersistJournal(input, (char *)&length, sizeof(length), hash))
+                return false;
+            position += record_head;
+            if (file > PERSIST_JOURNAL_WHOLE_FILE || length > size - end - position ||
+                (file == PERSIST_JOURNAL_WHOLE_FILE && offset > length))
+                return false;
+            for (uint64_t left = length; left > 0;)
+            {
+                size_t bytes = (size_t)std::min<uint64_t>(left, piece.size());
+                if (!readPersistJournal(input, piece.data(), bytes, hash))
+                    return false;
+                left -= bytes;
+            }
+            position += length;
+            records++;
+        }
+        uint64_t count;
+        if (!readPersistJournal(input, (char *)&count, sizeof(count), hash))
+            return false;
+        uint64_t expected = hash.value();
+        uint64_t stored;
+        input.read((char *)&stored, sizeof(stored));
+        return (size_t)input.gcount() == sizeof(stored) && count == records && stored == expected;
+    }
+
+    // At load, before the files of the index in location are read: a complete journal written again to them, which
+    // are then synced, and removed; an incomplete one only removed. Writing the bytes again is harmless, so a kill
+    // while a journal is applied leaves it to be applied at the next load.
+    inline PersistJournalOutcome applyPersistJournal(const std::string &location)
+    {
+        std::string path = location + "/" + PERSIST_JOURNAL_FILE;
+        struct stat status;
+        if (stat(path.c_str(), &status) != 0)
+        {
+            if (errno == ENOENT)
+                return PersistJournalOutcome::None;
+            throw std::runtime_error("Cannot read journal: " + path);
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input.is_open())
+            throw std::runtime_error("Cannot open journal: " + path);
+        input.seekg(0, std::ios::end);
+        uint64_t size = (uint64_t)input.tellg();
+        input.seekg(0, std::ios::beg);
+        if (!persistJournalComplete(input, size))
+        {
+            input.close();
+            removePersistJournal(location);
+            return PersistJournalOutcome::Discarded;
+        }
+
+        input.clear();
+        input.seekg(sizeof(PERSIST_JOURNAL_MAGIC) + sizeof(uint32_t), std::ios::beg);
+        std::fstream outputs[4];
+        for (int i = 0; i < 4; i++)
+        {
+            outputs[i].open(location + "/" + PERSIST_JOURNAL_FILES[i], std::ios::in | std::ios::out | std::ios::binary);
+            if (!outputs[i].is_open())
+                throw std::runtime_error("Cannot open file: " + location + "/" + PERSIST_JOURNAL_FILES[i]);
+        }
+        std::vector<char> piece(PERSIST_JOURNAL_PIECE);
+        std::vector<std::pair<std::string, std::string>> whole_files;
+        uint64_t position = sizeof(PERSIST_JOURNAL_MAGIC) + sizeof(uint32_t);
+        while (position < size - 2 * sizeof(uint64_t))
+        {
+            uint8_t file;
+            uint64_t offset;
+            uint64_t length;
+            readBinaryPOD(input, file);
+            readBinaryPOD(input, offset);
+            readBinaryPOD(input, length);
+            position += sizeof(file) + sizeof(offset) + sizeof(length) + length;
+            if (file == PERSIST_JOURNAL_WHOLE_FILE)
+            {
+                std::string name(offset, 0);
+                std::string bytes(length - offset, 0);
+                input.read(&name[0], name.size());
+                input.read(&bytes[0], bytes.size());
+                whole_files.emplace_back(std::move(name), std::move(bytes));
+                continue;
+            }
+            outputs[file].seekp(offset, std::ios::beg);
+            for (uint64_t left = length; left > 0;)
+            {
+                size_t bytes = (size_t)std::min<uint64_t>(left, piece.size());
+                input.read(piece.data(), bytes);
+                outputs[file].write(piece.data(), bytes);
+                left -= bytes;
+            }
+        }
+        bool written = input.good();
+        for (int i = 0; i < 4; i++)
+        {
+            outputs[i].flush();
+            written = written && outputs[i].good();
+            outputs[i].close();
+        }
+        input.close();
+        if (!written)
+            throw std::runtime_error("Cannot apply journal: " + path);
+        for (int i = 0; i < 4; i++)
+            syncPersistedFile(location + "/" + PERSIST_JOURNAL_FILES[i]);
+        for (const auto &whole : whole_files)
+            writePersistedWholeFile(location + "/" + whole.first, whole.second.data(), whole.second.size());
+        if (!whole_files.empty())
+            syncPersistDirectory(location);
+        removePersistJournal(location);
+        return PersistJournalOutcome::Applied;
+    }
+
+    // The second step of a save whose files are written without the lock of the index: the journal taken under that
+    // lock (takePersistJournal) written to the folder of the index in location and synced, with the folder and the
+    // folder above it, then written again to the files, which are synced, and removed, as at load
+    // (applyPersistJournal). A cut anywhere leaves the files of the save before with a journal torn, which the load
+    // discards, or a whole journal, which the load writes again: the index of the save before or of this one, as
+    // persistDirtyWithJournal. Needs no index: the caller lets one save at a time write the files of an index, and no
+    // load read them meanwhile.
+    inline void persistJournalBytes(const std::string &location, const char *data, size_t size)
+    {
+        writePersistedWholeFile(location + "/" + PERSIST_JOURNAL_FILE, data, size, true);
+        syncPersistDirectory(location);
+        size_t parent = location.find_last_of('/');
+        if (parent != std::string::npos && parent > 0)
+            syncPersistDirectory(location.substr(0, parent));
+        if (applyPersistJournal(location) != PersistJournalOutcome::Applied)
+            throw std::runtime_error("Cannot apply journal: " + location);
+    }
+
     template <typename dist_t>
     class HierarchicalNSW : public AlgorithmInterface<dist_t>
     {
@@ -198,6 +824,10 @@ namespace hnswlib
         char *length_memory_{nullptr};
         char **linkLists_{nullptr};
         std::vector<int> element_levels_; // keeps level of each element
+        // The offset in link_lists.bin of the list of each element counted so far: the lists of all the elements before
+        // it, each after its size. The level of an element is fixed when it is added, so these offsets never change;
+        // the cache only grows, and a load of the index clears it.
+        std::vector<uint64_t> link_list_offsets_;
 
         size_t data_size_{0};
 
@@ -223,6 +853,9 @@ namespace hnswlib
         std::string persist_location_;
         std::mutex elements_to_persist_lock_;    // lock for elements_to_persist_
         std::set<tableint> elements_to_persist_; // dirty elements to persist
+        // The dirty elements of the last journal taken (takePersistJournal), for restoreTakenElements after its write
+        // failed; under elements_to_persist_lock_ too.
+        std::set<tableint> taken_elements_;
         // File handles for persistence
         std::ofstream output_header_;              // output stream for header
         std::ofstream output_data_level0_;         // output stream for data level 0
@@ -311,11 +944,11 @@ namespace hnswlib
             label_offset_ = size_links_level0_ + data_size_;
             offsetLevel0_ = 0;
 
-            data_level0_memory_ = (char *)malloc(max_elements_ * size_data_per_element_);
+            data_level0_memory_ = (char *)index_memory::allocate(max_elements_ * size_data_per_element_);
             if (data_level0_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory");
 
-            length_memory_ = (char *)malloc(max_elements_ * sizeof(float));
+            length_memory_ = (char *)index_memory::allocate(max_elements_ * sizeof(float));
             if (length_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory");
 
@@ -327,7 +960,7 @@ namespace hnswlib
             enterpoint_node_ = -1;
             maxlevel_ = -1;
 
-            linkLists_ = (char **)malloc(sizeof(void *) * max_elements_);
+            linkLists_ = (char **)index_memory::allocate(sizeof(void *) * max_elements_);
             if (linkLists_ == nullptr)
                 throw std::runtime_error("Not enough memory: HierarchicalNSW failed to allocate linklists");
             size_links_per_element_ = maxM_ * sizeof(tableint) + sizeof(linklistsizeint);
@@ -346,14 +979,14 @@ namespace hnswlib
 
         ~HierarchicalNSW()
         {
-            free(data_level0_memory_);
+            index_memory::release(data_level0_memory_);
             for (tableint i = 0; i < cur_element_count; i++)
             {
                 if (element_levels_[i] > 0)
                     free(linkLists_[i]);
             }
-            free(linkLists_);
-            free(length_memory_);
+            index_memory::release(linkLists_);
+            index_memory::release(length_memory_);
             delete visited_list_pool_;
             closePersistentIndex();
         }
@@ -704,12 +1337,36 @@ namespace hnswlib
             elements_to_persist_.insert(internal_id);
         }
 
+        // Writes a link list of an existing element during an update: the selected links first, then the links the list
+        // holds now, while there is room. The caller holds the lock of the list. An update must not drop a link it does
+        // not need to: it may be the last incoming link of another element, or one just added by another thread.
+        void mergeLinkList(linklistsizeint *ll, const std::vector<tableint> &selected, size_t maxSize)
+        {
+            tableint *data = (tableint *)(ll + 1);
+            size_t size = getListCount(ll);
+            // The links of the list that the selection does not hold, compacted in place.
+            size_t kept = 0;
+            for (size_t idx = 0; idx < size; idx++)
+            {
+                if (std::find(selected.begin(), selected.end(), data[idx]) == selected.end())
+                    data[kept++] = data[idx];
+            }
+            // The selection first (its ids are distinct), then those links, while there is room.
+            size_t first = std::min(selected.size(), maxSize);
+            kept = std::min(kept, maxSize - first);
+            memmove(data + first, data, kept * sizeof(tableint));
+            for (size_t idx = 0; idx < first; idx++)
+                data[idx] = selected[idx];
+            setListCount(ll, first + kept);
+        }
+
         tableint mutuallyConnectNewElement(
             const void *data_point,
             tableint cur_c,
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> &top_candidates,
             int level,
-            bool isUpdate)
+            bool isUpdate,
+            bool mergeElementLinks = true)
         {
 
             // mark cur_c as dirty
@@ -748,16 +1405,34 @@ namespace hnswlib
                 {
                     throw std::runtime_error("The newly inserted element should have blank link list");
                 }
-                setListCount(ll_cur, selectedNeighbors.size());
-                tableint *data = (tableint *)(ll_cur + 1);
                 for (size_t idx = 0; idx < selectedNeighbors.size(); idx++)
                 {
-                    if (data[idx] && !isUpdate)
-                        throw std::runtime_error("Possible memory corruption");
                     if (level > element_levels_[selectedNeighbors[idx]])
                         throw std::runtime_error("Trying to make a link on a non-existent level");
-
-                    data[idx] = selectedNeighbors[idx];
+                }
+                if (isUpdate && mergeElementLinks)
+                {
+                    // Keep the links the element already has, while there is room.
+                    mergeLinkList(ll_cur, selectedNeighbors, Mcurmax);
+                }
+                else if (isUpdate)
+                {
+                    // A reused slot: the links of its old occupant do not belong to the new element.
+                    setListCount(ll_cur, selectedNeighbors.size());
+                    tableint *data = (tableint *)(ll_cur + 1);
+                    for (size_t idx = 0; idx < selectedNeighbors.size(); idx++)
+                        data[idx] = selectedNeighbors[idx];
+                }
+                else
+                {
+                    setListCount(ll_cur, selectedNeighbors.size());
+                    tableint *data = (tableint *)(ll_cur + 1);
+                    for (size_t idx = 0; idx < selectedNeighbors.size(); idx++)
+                    {
+                        if (data[idx])
+                            throw std::runtime_error("Possible memory corruption");
+                        data[idx] = selectedNeighbors[idx];
+                    }
                 }
             }
 
@@ -866,19 +1541,19 @@ namespace hnswlib
             std::vector<std::mutex>(new_max_elements).swap(link_list_locks_);
 
             // Reallocate base layer
-            char *data_level0_memory_new = (char *)realloc(data_level0_memory_, new_max_elements * size_data_per_element_);
+            char *data_level0_memory_new = (char *)index_memory::reallocate(data_level0_memory_, new_max_elements * size_data_per_element_);
             if (data_level0_memory_new == nullptr)
                 throw std::runtime_error("Not enough memory: resizeIndex failed to allocate base layer");
             data_level0_memory_ = data_level0_memory_new;
 
             // Reallocate length memory
-            char *length_memory_new = (char *)realloc(length_memory_, new_max_elements * sizeof(float));
+            char *length_memory_new = (char *)index_memory::reallocate(length_memory_, new_max_elements * sizeof(float));
             if (length_memory_new == nullptr)
                 throw std::runtime_error("Not enough memory: resizeIndex failed to allocate length memory");
             length_memory_ = length_memory_new;
 
             // Reallocate all other layers
-            char **linkLists_new = (char **)realloc(linkLists_, sizeof(void *) * new_max_elements);
+            char **linkLists_new = (char **)index_memory::reallocate(linkLists_, sizeof(void *) * new_max_elements);
             if (linkLists_new == nullptr)
                 throw std::runtime_error("Not enough memory: resizeIndex failed to allocate other layers");
             linkLists_ = linkLists_new;
@@ -1004,6 +1679,9 @@ namespace hnswlib
                 throw std::runtime_error("initPersistentIndex called for an index that is not set to persist on write");
             }
 
+            // A journal left in the folder belongs to the files of an index that was there before.
+            removePersistJournal(persist_location_);
+
             // Create the file handles for initial write
             std::ofstream output_header(this->getHeaderLocation(), std::ios::binary);
             std::ofstream output_data_level0(this->getDataLevel0Location(), std::ios::binary);
@@ -1045,6 +1723,24 @@ namespace hnswlib
         }
 
         // Persistence functions
+        unsigned int linkListSizeOf(size_t i) const
+        {
+            return element_levels_[i] > 0 ? size_links_per_element_ * element_levels_[i] : 0;
+        }
+
+        // The offset of the link list of element i in link_lists.bin, for i < cur_element_count.
+        uint64_t linkListOffset(size_t i)
+        {
+            if (link_list_offsets_.empty())
+                link_list_offsets_.push_back(0);
+            while (link_list_offsets_.size() <= i)
+            {
+                size_t last = link_list_offsets_.size() - 1;
+                link_list_offsets_.push_back(link_list_offsets_[last] + sizeof(unsigned int) + linkListSizeOf(last));
+            }
+            return link_list_offsets_[i];
+        }
+
         void persistDirty()
         {
             if (elements_to_persist_.size() == 0)
@@ -1088,23 +1784,17 @@ namespace hnswlib
             this->output_length_.flush();
 
             // Write the dirty link lists
-            this->output_link_lists_.seekp(0, std::ios::beg);
-            auto dirty_elements_iter = elements_to_persist_.begin();
-            // TODO: don't need to iterate over potentially all elements, could store it or memoize
-            for (size_t i = 0; i < cur_element_count && dirty_elements_iter != elements_to_persist_.end(); i++)
+            // Each dirty list at its offset, kept between saves, so that a save does not walk every element of the
+            // index.
+            for (const auto &id : elements_to_persist_)
             {
-                unsigned int linkListSize = element_levels_[i] > 0 ? size_links_per_element_ * element_levels_[i] : 0;
-                if (i == *dirty_elements_iter)
-                {
-                    writeBinaryPOD(this->output_link_lists_, linkListSize);
-                    if (linkListSize)
-                        this->output_link_lists_.write(linkLists_[i], linkListSize);
-                    dirty_elements_iter = std::next(dirty_elements_iter);
-                }
-                else
-                {
-                    this->output_link_lists_.seekp(linkListSize + sizeof(unsigned int), this->output_link_lists_.cur);
-                }
+                if (id >= cur_element_count)
+                    break;
+                unsigned int linkListSize = linkListSizeOf(id);
+                this->output_link_lists_.seekp(linkListOffset(id), std::ios::beg);
+                writeBinaryPOD(this->output_link_lists_, linkListSize);
+                if (linkListSize)
+                    this->output_link_lists_.write(linkLists_[id], linkListSize);
             }
             this->output_link_lists_.flush();
 
@@ -1117,6 +1807,156 @@ namespace hnswlib
             }
             // Durability (fsync) is the caller's responsibility.
             elements_to_persist_.clear();
+        }
+
+        std::string getPersistJournalLocation()
+        {
+            return persist_location_ + "/" + PERSIST_JOURNAL_FILE;
+        }
+
+        // The first step of persistDirtyWithJournal: the journal of the bytes that persistDirty would write now.
+        // Alone it leaves the files as they are, for tests and tools.
+        void writePersistJournal(const std::vector<std::pair<std::string, std::string>> &whole_files = {}, bool sync = false)
+        {
+            if (!persist_on_write_)
+            {
+                throw std::runtime_error("writePersistJournal called for an index that is not set to persist on write");
+            }
+
+            if (!_persist_file_handles_opened)
+            {
+                throw std::runtime_error("writePersistJournal called for an index that has not opened its file handles");
+            }
+
+            PersistJournalWriter journal(getPersistJournalLocation());
+            journalDirty(journal, persistWholeFiles(whole_files));
+            // Synced when sync is set, as persistDirtyWithJournal does.
+            journal.finish(sync);
+        }
+
+        // The first step of a save whose files are written without the lock of the caller: the journal of the bytes
+        // that persistDirty would write now, in memory, and the dirty elements taken, so that the elements changed from
+        // now on go to the next save. Under the lock of the caller that writes the index, as persistDirty; the
+        // second step is persistJournalBytes, and restoreTakenElements gives the elements back when it failed.
+        IndexBytes takePersistJournal(const std::vector<std::pair<std::string, std::string>> &whole_files = {})
+        {
+            return takePersistJournal(persistWholeFiles(whole_files));
+        }
+
+        IndexBytes takePersistJournal(const std::vector<PersistWholeFile> &whole_files)
+        {
+            if (!persist_on_write_)
+            {
+                throw std::runtime_error("takePersistJournal called for an index that is not set to persist on write");
+            }
+
+            PersistJournalLength length;
+            journalDirty(length, whole_files);
+            PersistJournalBuffer journal;
+            journal.reserve(length.size());
+            journalDirty(journal, whole_files);
+            IndexBytes bytes = journal.finish();
+            std::lock_guard<std::mutex> lock(elements_to_persist_lock_);
+            taken_elements_ = std::move(elements_to_persist_);
+            elements_to_persist_.clear();
+            return bytes;
+        }
+
+        // The dirty elements of the last journal taken given back, for the next save to write them, after the write of
+        // that journal failed. Under the lock of the caller that writes the index.
+        void restoreTakenElements()
+        {
+            std::lock_guard<std::mutex> lock(elements_to_persist_lock_);
+            elements_to_persist_.insert(taken_elements_.begin(), taken_elements_.end());
+            taken_elements_.clear();
+        }
+
+        // The records of the journal of the bytes that persistDirty would write now, to a PersistJournalWriter or a
+        // PersistJournalBuffer, without its end.
+        template <typename Journal>
+        void journalDirty(Journal &journal, const std::vector<PersistWholeFile> &whole_files)
+        {
+            std::ostringstream header;
+            persistHeader(header);
+            std::string header_bytes = header.str();
+            journal.record(PERSIST_JOURNAL_HEADER, 0, header_bytes.size());
+            journal.write(header_bytes.data(), header_bytes.size());
+
+            // Runs of consecutive dirty elements, [first, last), which lie one after the other in each file.
+            std::vector<std::pair<size_t, size_t>> runs;
+            for (const auto &id : elements_to_persist_)
+            {
+                if (!runs.empty() && runs.back().second == id)
+                    runs.back().second = id + 1;
+                else
+                    runs.emplace_back(id, id + 1);
+            }
+            for (const auto &run : runs)
+            {
+                size_t bytes = (run.second - run.first) * size_data_per_element_;
+                journal.record(PERSIST_JOURNAL_DATA_LEVEL0, (uint64_t)run.first * size_data_per_element_, bytes);
+                journal.write(data_level0_memory_ + run.first * size_data_per_element_, bytes);
+            }
+            for (const auto &run : runs)
+            {
+                size_t bytes = (run.second - run.first) * sizeof(float);
+                journal.record(PERSIST_JOURNAL_LENGTH, (uint64_t)run.first * sizeof(float), bytes);
+                journal.write(length_memory_ + run.first * sizeof(float), bytes);
+            }
+
+            // A link list has no fixed size: an element lies after the lists of all the elements before it, as
+            // persistDirty walks them.
+            for (const auto &run : runs)
+            {
+                if (run.first >= cur_element_count)
+                    break;
+                size_t last = std::min<size_t>(run.second, cur_element_count);
+                uint64_t offset = linkListOffset(run.first);
+                uint64_t bytes = 0;
+                for (size_t j = run.first; j < last; j++)
+                    bytes += sizeof(unsigned int) + linkListSizeOf(j);
+                journal.record(PERSIST_JOURNAL_LINK_LISTS, offset, bytes);
+                for (size_t j = run.first; j < last; j++)
+                {
+                    unsigned int size = linkListSizeOf(j);
+                    journal.writePOD(size);
+                    if (size)
+                        journal.write(linkLists_[j], size);
+                }
+            }
+            for (const auto &whole : whole_files)
+                journal.wholeFile(whole.name, whole.data, whole.size);
+        }
+
+        // persistDirty with a journal: the journal of the dirty elements and of the whole files given written first, then
+        // persistDirty, then the whole files written in the folder of the index, and
+        // the journal removed. A kill in the middle leaves the journal, which applyPersistJournal writes again to all of
+        // them at load: the index and the whole files are of the same save.
+        void persistDirtyWithJournal(const std::vector<std::pair<std::string, std::string>> &whole_files = {})
+        {
+            if (elements_to_persist_.size() == 0 && whole_files.empty())
+            {
+                return;
+            }
+
+            // Durable against a power loss and a snapshot of the disk: the
+            // journal and the folder that holds it and the files are synced before a file is touched, the files after
+            // they are written, and the journal is removed only then. A cut anywhere leaves the files of the save before
+            // with a journal torn, which the load discards, or a whole journal, which the load writes again: the index of
+            // the save before or of this one, never a mix. Distributed Chroma writes new files and publishes them whole;
+            // here that would copy the whole index at every save.
+            writePersistJournal(whole_files, true);
+            syncPersistDirectory(persist_location_);
+            size_t parent = persist_location_.find_last_of('/');
+            if (parent != std::string::npos && parent > 0)
+                syncPersistDirectory(persist_location_.substr(0, parent));
+            persistDirty();
+            output_header_.flush();
+            for (size_t i = 0; i < 4; i++)
+                syncPersistedFile(persist_location_ + "/" + PERSIST_JOURNAL_FILES[i]);
+            for (const auto &whole : whole_files)
+                writePersistedWholeFile(persist_location_ + "/" + whole.first, whole.second.data(), whole.second.size(), true);
+            removePersistJournal(persist_location_, true);
         }
 
         constexpr size_t calculateHeaderSize() const {
@@ -1259,7 +2099,7 @@ namespace hnswlib
             if (!input_data_level0.good())
                 throw std::runtime_error("Data level0 stream is not in good state");
 
-            data_level0_memory_ = (char *)malloc(max_elements * size_data_per_element_);
+            data_level0_memory_ = (char *)index_memory::allocate(max_elements * size_data_per_element_);
             if (data_level0_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory: loadPersistedIndex failed to allocate level0");
             input_data_level0.read(data_level0_memory_, max_elements * size_data_per_element_);
@@ -1268,7 +2108,7 @@ namespace hnswlib
             if (!input_length.good())
                 throw std::runtime_error("Length stream is not in good state");
 
-            length_memory_ = (char *)malloc(max_elements * sizeof(float));
+            length_memory_ = (char *)index_memory::allocate(max_elements * sizeof(float));
             if (length_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory: loadPersistedIndex failed to allocate length_memory_");
             input_length.read(length_memory_, max_elements * sizeof(float));
@@ -1344,10 +2184,11 @@ namespace hnswlib
 
             visited_list_pool_ = new VisitedListPool(1, max_elements_);
 
-            linkLists_ = (char **)malloc(sizeof(void *) * max_elements_);
+            linkLists_ = (char **)index_memory::allocate(sizeof(void *) * max_elements_);
             if (linkLists_ == nullptr)
                 throw std::runtime_error("Not enough memory: loadPersistedIndex failed to allocate linklists");
             element_levels_ = std::vector<int>(max_elements_);
+            link_list_offsets_.clear();
             revSize_ = 1.0 / mult_;
             ef_ = 10;
             for (size_t i = 0; i < cur_element_count; i++)
@@ -1448,12 +2289,12 @@ namespace hnswlib
 
             input.seekg(pos, input.beg);
 
-            data_level0_memory_ = (char *)malloc(max_elements * size_data_per_element_);
+            data_level0_memory_ = (char *)index_memory::allocate(max_elements * size_data_per_element_);
             if (data_level0_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory: loadIndex failed to allocate level0");
             input.read(data_level0_memory_, cur_element_count * size_data_per_element_);
 
-            length_memory_ = (char *)malloc(max_elements * sizeof(float));
+            length_memory_ = (char *)index_memory::allocate(max_elements * sizeof(float));
             if (length_memory_ == nullptr)
                 throw std::runtime_error("Not enough memory: loadIndex failed to allocate length_memory_");
             input.read(length_memory_, cur_element_count * sizeof(float));
@@ -1702,11 +2543,13 @@ namespace hnswlib
                 lock_table.unlock();
 
                 unmarkDeletedInternal(internal_id_replaced);
-                updatePoint(data_point, internal_id_replaced, 1.0);
+                // The slot keeps the link lists of its old occupant: the new element must not take them as its own.
+                updatePoint(data_point, internal_id_replaced, 1.0, false);
             }
         }
 
-        void updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability)
+        // keepElementLinks: false when the slot of a deleted element is reused, whose own links belong to the old element.
+        void updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability, bool keepElementLinks = true)
         {
             const void *newPoint = dataPoint;
 
@@ -1790,23 +2633,24 @@ namespace hnswlib
                     // Retrieve neighbours using heuristic and set connections.
                     getNeighborsByHeuristic2(candidates, layer == 0 ? maxM0_ : maxM_);
 
+                    std::vector<tableint> selected;
+                    selected.reserve(candidates.size());
+                    while (candidates.size() > 0)
+                    {
+                        selected.push_back(candidates.top().second);
+                        candidates.pop();
+                    }
+                    // The closest first, then the links the neighbor holds now, while there is room.
+                    std::reverse(selected.begin(), selected.end());
+                    markElementToPersist(neigh);
                     {
                         std::unique_lock<std::mutex> lock(link_list_locks_[neigh]);
-                        linklistsizeint *ll_cur;
-                        ll_cur = get_linklist_at_level(neigh, layer);
-                        size_t candSize = candidates.size();
-                        setListCount(ll_cur, candSize);
-                        tableint *data = (tableint *)(ll_cur + 1);
-                        for (size_t idx = 0; idx < candSize; idx++)
-                        {
-                            data[idx] = candidates.top().second;
-                            candidates.pop();
-                        }
+                        mergeLinkList(get_linklist_at_level(neigh, layer), selected, layer == 0 ? maxM0_ : maxM_);
                     }
                 }
             }
 
-            repairConnectionsForUpdate(newPoint, entryPointCopy, internalId, elemLevel, maxLevelCopy);
+            repairConnectionsForUpdate(newPoint, entryPointCopy, internalId, elemLevel, maxLevelCopy, keepElementLinks);
         }
 
         void repairConnectionsForUpdate(
@@ -1814,7 +2658,8 @@ namespace hnswlib
             tableint entryPointInternalId,
             tableint dataPointInternalId,
             int dataPointLevel,
-            int maxLevel)
+            int maxLevel,
+            bool keepElementLinks = true)
         {
             tableint currObj = entryPointInternalId;
             if (dataPointLevel < maxLevel)
@@ -1881,7 +2726,13 @@ namespace hnswlib
                             filteredTopCandidates.pop();
                     }
 
-                    currObj = mutuallyConnectNewElement(dataPoint, dataPointInternalId, filteredTopCandidates, level, true);
+                    currObj = mutuallyConnectNewElement(dataPoint, dataPointInternalId, filteredTopCandidates, level, true, keepElementLinks);
+                }
+                else if (!keepElementLinks)
+                {
+                    // No other element to link to: a reused slot must not keep the links of the element it replaced.
+                    std::unique_lock<std::mutex> lock(link_list_locks_[dataPointInternalId]);
+                    setListCount(get_linklist_at_level(dataPointInternalId, level), 0);
                 }
             }
         }
