@@ -1725,8 +1725,12 @@ namespace hnswlib
             // Both the vector and its normalization length still need saving.
             markElementToPersist(internalId);
 
+            // addPoint changes these two together while it holds `global`. Read without the
+            // lock, a new level can come with an old entry point that has no links there.
+            std::unique_lock<std::mutex> lock_global(global);
             int maxLevelCopy = maxlevel_;
             tableint entryPointCopy = enterpoint_node_;
+            lock_global.unlock();
             // If point to be updated is entry point and graph just contains single element then just return.
             if (entryPointCopy == internalId && cur_element_count == 1)
                 return;

@@ -65,4 +65,7 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
 
     add_executable(integrity_test tests/cpp/integrity_test.cpp)
     target_link_libraries(integrity_test hnswlib)
+
+    add_executable(update_entry_point_test tests/cpp/update_entry_point_test.cpp)
+    target_link_libraries(update_entry_point_test hnswlib)
 endif()
